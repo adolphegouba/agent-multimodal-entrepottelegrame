@@ -1,0 +1,16 @@
+python-telegram-bot==20.7
+flask==2.3.3
+sqlalchemy==2.0.23
+pymysql==1.1.0
+cryptography==41.0.7
+spacy==3.7.2
+transformers==4.36.2
+torch==2.1.1 --index-url https://download.pytorch.org/whl/cpu
+speechrecognition==3.10.0
+gtts==2.5.1
+opencv-python==4.8.1.78
+pillow==10.1.0
+pytesseract==0.3.10
+openai-whisper==20231117
+python-dotenv==1.0.0
+pydub==0.25.1

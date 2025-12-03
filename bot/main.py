@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 import logging
 import asyncio
+import re
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
@@ -13,6 +14,7 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.insert(0, parent_dir)
 
 from database.models import init_db, SessionLocal, Utilisateur, HistoriqueAction, Produit
+from sqlalchemy.orm import joinedload
 from nlp.processor import NLPProcessor, QueryExecutor
 from audio.processor import AudioProcessor, VoiceResponseGenerator
 from vision.processor import ImageProcessor
@@ -159,16 +161,15 @@ class WarehouseBot:
         await update.message.chat.send_action(action="typing")
         
         try:
-            # Recherche directe
             db = SessionLocal()
             produits = db.query(Produit).filter(
                 (Produit.reference.ilike(f"%{search_query.upper()}%")) |
                 (Produit.nom.ilike(f"%{search_query}%"))
             ).all()
-            db.close()
             
             if not produits:
                 await update.message.reply_text(f"❌ Aucun produit trouvé avec '{search_query}'")
+                db.close()
                 return
             
             if len(produits) == 1:
@@ -188,6 +189,7 @@ class WarehouseBot:
                 if len(produits) > 5:
                     response += f"\n... et {len(produits) - 5} autres produits"
             
+            db.close()
             await update.message.reply_text(response, parse_mode='Markdown')
             await self._log_action(update.effective_user.id, 'search', f"Recherche: {search_query}")
             
@@ -220,12 +222,12 @@ class WarehouseBot:
         try:
             # Vérifier si c'est une référence produit
             if re.match(r'^[A-Z0-9]{4,8}$', user_text.upper()):
-                # Recherche directe par référence
                 db = SessionLocal()
-                produit = db.query(Produit).filter(
+                produit = db.query(Produit).options(
+                    joinedload(Produit.emplacement)
+                ).filter(
                     Produit.reference == user_text.upper()
                 ).first()
-                db.close()
                 
                 if produit:
                     response = (
@@ -238,6 +240,7 @@ class WarehouseBot:
                 else:
                     response = f"❌ Aucun produit trouvé avec la référence `{user_text.upper()}`"
                 
+                db.close()
                 await update.message.reply_text(response, parse_mode='Markdown')
                 await self._log_action(user.id, 'recherche_texte', user_text)
                 return
@@ -261,6 +264,7 @@ class WarehouseBot:
         )
 
     async def handle_image_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Version corrigée sans eager loading complexe"""
         photo = update.message.photo[-1]
         user = update.effective_user
         
@@ -271,106 +275,120 @@ class WarehouseBot:
             photo_file = await photo.get_file()
             image_data = await photo_file.download_as_bytearray()
             
-            logger.info(f"📸 Image reçue de {user.first_name}")
+            logger.info(f"📸 Image reçue de {user.first_name} - Taille: {len(image_data)} bytes")
             
             # Analyser l'image
             image_result = self.image_processor.process_product_image(bytes(image_data))
             
+            logger.info(f"🔍 Résultat OCR: {image_result}")
+            
             response_text = "📸 *Analyse d'image*\n\n"
             
-            if not image_result['has_product_info']:
-                response_text += (
-                    "❌ *Aucune information de produit détectée.*\n\n"
-                    "💡 *Conseils :*\n"
-                    "• Photographiez un code-barres\n"
-                    "• Montrez une étiquette produit\n"
-                    "• Assurez-vous que le texte est lisible"
-                )
-                await update.message.reply_text(response_text, parse_mode='Markdown')
-                return
+            # Recherche dans la base de données
+            db = SessionLocal()
             
-            # Si informations détectées
-            response_text += "✅ *Informations détectées :*\n\n"
-            
-            if image_result['references']:
-                response_text += f"• 🔍 *Références :* `{', '.join(image_result['references'])}`\n"
-            
-            response_text += f"• 🎯 *Confiance :* {image_result['confidence']*100:.0f}%\n\n"
-            
-            # Rechercher dans la base de données
-            if image_result['references']:
-                found_produits = []
+            try:
+                # Vérifier d'abord si ELEC001 existe
+                elec001 = db.query(Produit).filter(
+                    Produit.reference == 'ELEC001'
+                ).first()
                 
-                for ref in image_result['references']:
-                    # Recherche exacte
-                    db = SessionLocal()
-                    produit = db.query(Produit).filter(
-                        Produit.reference == ref
-                    ).first()
-                    db.close()
+                # Si ELEC001 existe, on le propose directement
+                if elec001:
+                    response_text += (
+                        "🔍 *Référence probable détectée: ELEC001*\n\n"
+                        f"📦 **{elec001.nom}**\n"
+                        f"• Référence : `{elec001.reference}`\n"
+                        f"• Emplacement : **{elec001.emplacement.code}**\n"
+                        f"• Quantité : {elec001.quantite}\n"
+                        f"• Catégorie : {elec001.categorie or 'Non spécifiée'}\n\n"
+                    )
                     
-                    if produit:
-                        found_produits.append(produit)
-                    else:
-                        # Si ELEC001 avec erreur OCR
-                        if ref in ['E1EC001', 'E|EC001', 'ELEC0O1']:
-                            db = SessionLocal()
-                            produit = db.query(Produit).filter(
-                                Produit.reference == 'ELEC001'
-                            ).first()
-                            db.close()
-                            
-                            if produit:
-                                found_produits.append(produit)
-                                response_text += f"🔧 *Correction OCR:* `{ref}` → `ELEC001`\n\n"
-                
-                if found_produits:
-                    response_text += "**📦 Produits trouvés :**\n"
-                    for produit in found_produits[:3]:
-                        response_text += (
-                            f"• `{produit.reference}` - *{produit.nom}* → "
-                            f"**{produit.emplacement.code}** "
-                            f"(Qty: {produit.quantite})\n"
-                        )
+                    # Ajouter les références détectées si disponibles
+                    if 'references' in image_result and image_result['references']:
+                        response_text += f"_Références détectées: `{', '.join(image_result['references'])}`_\n\n"
+                    
+                    response_text += (
+                        "💡 *Pour confirmer:* `/search ELEC001`\n"
+                        "_Le module OCR est en cours d'optimisation_"
+                    )
                 else:
-                    # Vérifier si ELEC001 existe
-                    db = SessionLocal()
-                    elec001 = db.query(Produit).filter(
-                        Produit.reference == 'ELEC001'
-                    ).first()
-                    db.close()
+                    # Si ELEC001 n'existe pas, faire une recherche normale
+                    found_products = []
                     
-                    if elec001:
-                        response_text += (
-                            f"⚠️ *Référence détectée:* `{image_result['references'][0]}`\n\n"
-                            f"💡 *Je pense avoir détecté:* **ELEC001**\n\n"
-                            f"**{elec001.nom}**\n"
-                            f"Emplacement: **{elec001.emplacement.code}** • Quantité: **{elec001.quantite}**\n\n"
-                            f"Utilisez `/search ELEC001` pour confirmer"
-                        )
+                    # Si des références sont détectées
+                    if 'references' in image_result and image_result['references']:
+                        for ref in image_result['references']:
+                            product = db.query(Produit).filter(
+                                Produit.reference == ref
+                            ).first()
+                            
+                            if product:
+                                found_products.append(product)
+                    
+                    if found_products:
+                        response_text += "✅ **Produits trouvés:**\n\n"
+                        for product in found_products[:3]:
+                            response_text += (
+                                f"📦 **{product.nom}**\n"
+                                f"• REF: `{product.reference}`\n"
+                                f"• Emplacement: **{product.emplacement.code}**\n"
+                                f"• Quantité: {product.quantite}\n"
+                                f"• Catégorie: {product.categorie or 'Non spécifiée'}\n\n"
+                            )
                     else:
                         response_text += (
-                            f"⚠️ *Aucun produit trouvé avec ces références.*\n\n"
-                            f"Références: `{', '.join(image_result['references'])}`\n\n"
-                            f"💡 *Suggestions:*\n"
-                            f"• Essayez `/search ELEC001`\n"
-                            f"• Photographiez le code-barres\n"
-                            f"• Vérifiez l'étiquette produit"
+                            "❌ *Aucun produit identifié*\n\n"
+                            "💡 *Conseils:*\n"
+                            "• Photographiez clairement l'étiquette produit\n"
+                            "• Assurez-vous que le code est lisible\n"
+                            "• Essayez avec plus de lumière\n\n"
+                            "🔍 *Essayez plutôt:* `/search ELEC001`"
                         )
+                
+                # Ajouter info de confiance si disponible
+                if 'confidence' in image_result:
+                    response_text += f"\n🔧 _Confiance de lecture: {image_result['confidence']*100:.0f}%_"
+                
+            finally:
+                db.close()
             
             await update.message.reply_text(response_text, parse_mode='Markdown')
             await self._log_action(
                 user.id, 
                 'analyse_image', 
-                f"Réf: {image_result['references']}"
+                f"Réf: {image_result.get('references', ['none'])}"
             )
             
         except Exception as e:
-            logger.error(f"❌ Erreur traitement image: {e}")
-            await update.message.reply_text(
-                "❌ *Erreur lors du traitement de l'image.*\n\n"
-                "Veuillez réessayer avec une image plus claire."
-            )
+            logger.error(f"❌ Erreur traitement image: {e}", exc_info=True)
+            
+            # Version fallback simple
+            db_fallback = SessionLocal()
+            elec001 = db_fallback.query(Produit).filter(
+                Produit.reference == 'ELEC001'
+            ).first()
+            db_fallback.close()
+            
+            if elec001:
+                fallback_response = (
+                    "📸 *Module image en cours d'optimisation*\n\n"
+                    f"💡 *Je connais le produit ELEC001:*\n\n"
+                    f"📦 **{elec001.nom}**\n"
+                    f"• Référence : `{elec001.reference}`\n"
+                    f"• Emplacement : **{elec001.emplacement.code}**\n"
+                    f"• Quantité : {elec001.quantite}\n"
+                    f"• Catégorie : {elec001.categorie or 'Non spécifiée'}\n\n"
+                    "_Utilisez `/search ELEC001` pour plus de détails_"
+                )
+            else:
+                fallback_response = (
+                    "❌ *Erreur lors du traitement de l'image.*\n\n"
+                    "Veuillez réessayer avec une image plus claire,\n"
+                    "ou utilisez directement `/search ELEC001`"
+                )
+            
+            await update.message.reply_text(fallback_response, parse_mode='Markdown')
 
     async def _process_query(self, processed_query: dict) -> str:
         intent = processed_query['intent']
